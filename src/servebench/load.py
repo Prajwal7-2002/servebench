@@ -8,8 +8,7 @@ import math
 import random
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator
-
-import aiohttp
+from typing import TYPE_CHECKING
 
 from .client import RequestSpec, send_request
 from .metrics import percentile, summarize, summarize_repeats
@@ -18,6 +17,9 @@ from .prompts import Prompt
 from .results import LevelResult, RequestResult
 from .telemetry import GpuSampler
 from .tokens import Counter
+
+if TYPE_CHECKING:
+    import aiohttp
 
 
 class LagMonitor:
@@ -66,6 +68,8 @@ def poisson_delays(n: int, rate: float, seed: int = 0) -> list[float]:
 def make_session(max_connections: int | None, timeout: float) -> aiohttp.ClientSession:
     """One session per level. `timeout` is per read (no gap between chunks may exceed it),
     like a stalled stream; there is no total limit, since long answers are legitimate."""
+    import aiohttp
+
     connector = aiohttp.TCPConnector(limit=max_connections or 0, limit_per_host=0)
     return aiohttp.ClientSession(
         connector=connector,

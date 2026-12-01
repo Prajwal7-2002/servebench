@@ -75,6 +75,9 @@ Full control:
 servebench run --url http://127.0.0.1:11434/v1 --model qwen2.5:0.5b \
     --concurrency 1,2,4,8 --input-len 256 --output-len 128 --out runs/ollama.json
 
+# repeat a saved benchmark with its original settings and seed
+servebench rerun runs/ollama.json
+
 # how many concurrent users fit your latency targets?
 servebench find-capacity --url http://127.0.0.1:11434/v1 --model qwen2.5:0.5b \
     --out runs/ollama-cap.json

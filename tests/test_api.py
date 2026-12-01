@@ -2,6 +2,8 @@
 `servebench.benchmark`, `check_regression`, `compare`.
 """
 
+import subprocess
+import sys
 from pathlib import Path
 
 import servebench
@@ -59,6 +61,24 @@ def test_top_level_exports():
     assert hasattr(servebench, "Summary")
     assert hasattr(servebench, "Stats")
     assert hasattr(servebench, "__version__")
+
+
+def test_importing_cli_does_not_eagerly_load_benchmark_dependencies():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, servebench.cli; "
+            "assert 'servebench.api' not in sys.modules; "
+            "assert 'aiohttp' not in sys.modules; "
+            "assert 'pydantic' not in sys.modules; "
+            "assert 'rich.console' not in sys.modules; "
+            "assert 'rich.table' not in sys.modules",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_compare_api(tmp_path: Path):

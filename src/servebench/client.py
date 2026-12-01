@@ -12,12 +12,14 @@ import json
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-
-import aiohttp
+from typing import TYPE_CHECKING
 
 from .prompts import Prompt
 from .results import RequestResult
 from .tokens import Counter
+
+if TYPE_CHECKING:
+    import aiohttp
 
 
 @dataclass
@@ -118,6 +120,8 @@ async def send_request(
     counter: Counter | None = None,
 ) -> RequestResult:
     """Send one streaming request. Never raises for server/network errors; they go in `error`."""
+    import aiohttp
+
     start = time.perf_counter()
     res = RequestResult(index=index, start=start - (t0 if t0 is not None else start))
     pieces: list[str] = []
