@@ -197,6 +197,7 @@ class RunConfig(BaseModel):
     ignore_eos: bool = True
     temperature: float = 0.0
     timeout: float = 300.0
+    gpu_index: int = 0
     slo_ttft_ms: float | None = 500.0
     slo_tpot_ms: float | None = 50.0
     tokenizer: str | None = None

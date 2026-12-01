@@ -62,7 +62,29 @@ servebench run [OPTIONS]
 
 ---
 
-## 3. `servebench check`
+## 3. `servebench rerun`
+
+Repeats a saved benchmark using its recorded configuration and seed. The new run is written next
+to the source as `<name>-rerun.json` by default; `--out` can select another destination.
+
+```bash
+servebench rerun run.json [OPTIONS]
+```
+
+### Options
+- `--url TEXT`: Override the saved server URL.
+- `--model TEXT`: Override the saved model name.
+- `--prompts TEXT`: Override the saved prompt source.
+- `--trace PATH`: Override the saved request trace.
+- `--api-key TEXT`: Bearer token if required; can also be supplied through `OPENAI_API_KEY`.
+- `--out PATH`: Destination for the new run JSON. The source run cannot be overwritten.
+
+The API key is used for the rerun but is not written to the result file. Saved prompt or trace
+files must still be available; use the corresponding override if a file has moved.
+
+---
+
+## 4. `servebench check`
 
 CI Performance Regression Gate. Compares a candidate benchmark run against a baseline run and exits with code 1 if regressions exceed thresholds.
 
@@ -79,7 +101,7 @@ servebench check CANDIDATE_JSON --baseline BASELINE_JSON [OPTIONS]
 
 ---
 
-## 4. `servebench compare-models`
+## 5. `servebench compare-models`
 
 Renders a side-by-side terminal comparison table across multiple benchmarked models or engine configurations.
 
@@ -98,7 +120,7 @@ Compares:
 
 ---
 
-## 5. `servebench find-context-limit`
+## 6. `servebench find-context-limit`
 
 Systematically tests increasing prompt context lengths (doubling from start to max) to determine the maximum workable context window before GPU out-of-memory (OOM) or request timeout.
 
@@ -108,7 +130,7 @@ servebench find-context-limit --url http://127.0.0.1:8000/v1 --model llama-3-8b 
 
 ---
 
-## 6. `servebench find-capacity`
+## 7. `servebench find-capacity`
 
 Automates doubling search and binary search to identify the exact saturation knee where latency crosses target SLOs.
 
@@ -118,7 +140,7 @@ servebench find-capacity --url http://127.0.0.1:8000/v1 --model llama-3-8b --slo
 
 ---
 
-## 7. `servebench report`
+## 8. `servebench report`
 
 Generates terminal tables, interactive HTML reports with charts, and CSV files from one or more saved `run.json` files.
 

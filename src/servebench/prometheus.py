@@ -7,9 +7,11 @@ KV cache usage, token counters, and prefix cache hit rates on the same timeline 
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-import aiohttp
+if TYPE_CHECKING:
+    import aiohttp
 
 # Standard known gauges across engines
 GAUGE_PATTERNS = {
@@ -96,6 +98,8 @@ async def scrape_prometheus(
     url: str, session: aiohttp.ClientSession | None = None, timeout_s: float = 3.0
 ) -> dict[str, float] | None:
     """Fetch and parse Prometheus metrics from `url`. Never raises on failure."""
+    import aiohttp
+
     close_session = False
     if session is None:
         session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s))

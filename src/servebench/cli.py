@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlparse
 
 try:
@@ -26,40 +26,38 @@ except Exception:
     pass
 
 import typer
-from rich.console import Console
-from rich.table import Table
 
 from . import __version__, detect, system
-from . import quick as quick_mod
-from .capacity import find_capacity, passes
-from .check import CheckThresholds, evaluate_regression, print_check_report
-from .client import RequestSpec, send_request
-from .diagnosis import diagnose_run
-from .load import check_warmup, level_runner, make_session, run_sweep
-from .prometheus import resolve_metrics_url
-from .prompts import Prompt, load_prompts
-from .report import (
-    RunFileError,
-    load_run,
-    print_run,
-    resummarize,
-    save_run,
-    write_csv,
-    write_report,
-    write_requests_csv,
-)
-from .results import Environment, LevelResult, RunConfig, RunResult
-from .roofline import compute_roofline, render_ascii_roofline
-from .tokens import Counter, make_counter
-from .top import run_top_monitor
-from .tune import evaluate_tuning
-from .workloads import PRESETS, generate_workload_requests, load_trace_file
+
+if TYPE_CHECKING:
+    from rich.console import Console
+
+    from .client import RequestSpec
+    from .prompts import Prompt
+    from .results import Environment, LevelResult, RunConfig, RunResult
+    from .tokens import Counter
 
 app = typer.Typer(
-    add_completion=False, no_args_is_help=True, help="Load-test any OpenAI-compatible LLM endpoint."
+    add_completion=False,
+    no_args_is_help=True,
+    help="Load-test any OpenAI-compatible LLM endpoint.",
+    rich_markup_mode=None,
 )
-# keep the wide results table readable when output is piped or captured
-console = Console(width=None if sys.stdout.isatty() else 160)
+
+
+class _LazyConsole:
+    def __init__(self) -> None:
+        self._console: Console | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        if self._console is None:
+            from rich.console import Console
+
+            self._console = Console(width=None if sys.stdout.isatty() else 160)
+        return getattr(self._console, name)
+
+
+console = _LazyConsole()
 
 
 def parse_levels(text: str) -> list[float]:
@@ -256,8 +254,16 @@ def _setup(
     shared_prefix_tokens=None,
     trace=None,
     gpu_telemetry=True,
+    gpu_index=0,
     scrape_metrics=None,
 ) -> Setup:
+    from .client import RequestSpec
+    from .prometheus import resolve_metrics_url
+    from .prompts import load_prompts
+    from .results import Environment, RunConfig
+    from .tokens import make_counter
+    from .workloads import PRESETS, generate_workload_requests, load_trace_file
+
     if endpoint not in ("chat", "completions"):
         raise typer.BadParameter("--endpoint must be 'chat' or 'completions'")
     if duration is not None and duration <= 0:
@@ -304,6 +310,7 @@ def _setup(
         ignore_eos=ignore_eos,
         temperature=temperature,
         timeout=timeout,
+        gpu_index=gpu_index,
         slo_ttft_ms=slo_ttft_ms,
         slo_tpot_ms=slo_tpot_ms,
         tokenizer=tokenizer,
@@ -399,6 +406,8 @@ def _finish(
     csv_path: Path | None = None,
     csv_requests_path: Path | None = None,
 ) -> None:
+    from .report import print_run, save_run, write_csv, write_requests_csv
+
     print_run(result, console)
     if out:
         save_run(result, out)
@@ -409,6 +418,66 @@ def _finish(
     if csv_requests_path:
         write_requests_csv(result, csv_requests_path)
         console.print(f"Saved requests CSV {csv_requests_path}")
+
+
+def _execute_benchmark(
+    st: Setup,
+    *,
+    out: Path | None,
+    label: str | None = None,
+    csv_path: Path | None = None,
+    csv_requests_path: Path | None = None,
+) -> None:
+    from .diagnosis import diagnose_run
+    from .load import run_sweep
+    from .results import RunResult
+
+    cfg = st.cfg
+    rep_txt = f" (x{cfg.repeat} repeats)" if cfg.repeat > 1 else ""
+    console.print(
+        f"servebench {__version__}: {cfg.mode} sweep {cfg.levels}{rep_txt} "
+        f"against {cfg.url} ({cfg.model})"
+    )
+    try:
+        levels_out = asyncio.run(
+            run_sweep(
+                st.spec,
+                st.prompts_for,
+                cfg.mode,
+                cfg.levels,
+                cfg.num_requests,
+                duration=cfg.duration,
+                min_duration=cfg.min_duration,
+                repeat=cfg.repeat,
+                warmup_requests=cfg.warmup,
+                timeout=cfg.timeout,
+                seed=cfg.seed,
+                max_concurrency=cfg.max_concurrency,
+                slo_ttft_ms=cfg.slo_ttft_ms,
+                slo_tpot_ms=cfg.slo_tpot_ms,
+                counter=st.counter,
+                on_level=_print_level,
+                burstiness=cfg.burstiness,
+                gpu_telemetry=cfg.gpu_telemetry,
+                gpu_index=cfg.gpu_index,
+                metrics_url=st.metrics_url,
+            )
+        )
+    except RuntimeError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1) from e
+    st.after_run()
+    run_res = RunResult(
+        label=label or (out.stem if out else cfg.model),
+        config=cfg,
+        environment=st.env,
+        levels=levels_out,
+    )
+    gpus_with_samples = [lv.gpu_telemetry for lv in levels_out if lv.gpu_telemetry]
+    if gpus_with_samples:
+        run_res.gpu_telemetry = gpus_with_samples[-1]
+    run_res.bottleneck_diagnosis = diagnose_run(run_res).model_dump()
+    _finish(run_res, out, csv_path, csv_requests_path)
 
 
 @app.command()
@@ -608,54 +677,93 @@ def run(
         shared_prefix_tokens=shared_prefix_tokens,
         trace=trace,
         gpu_telemetry=gpu,
+        gpu_index=gpu_index,
         scrape_metrics=scrape_metrics,
     )
 
-    rep_txt = f" (x{repeat} repeats)" if repeat > 1 else ""
-    console.print(
-        f"servebench {__version__}: {mode} sweep {levels}{rep_txt} against {url} ({model})"
+    _execute_benchmark(
+        st,
+        out=out,
+        label=label,
+        csv_path=csv,
+        csv_requests_path=csv_requests,
     )
+
+
+@app.command()
+def rerun(
+    run_file: Annotated[
+        Path,
+        typer.Argument(help="A previous run.json", exists=True, dir_okay=False),
+    ],
+    url: Annotated[str | None, typer.Option(help="Override the saved server URL")] = None,
+    model: Annotated[str | None, typer.Option(help="Override the saved model name")] = None,
+    prompts: Annotated[str | None, typer.Option(help="Override the saved prompt source")] = None,
+    trace: Annotated[Path | None, typer.Option(help="Override the saved request trace")] = None,
+    api_key: ApiKey = None,
+    out: Out = None,
+) -> None:
+    """Repeat a saved benchmark with its original settings and seed."""
+    from .report import RunFileError, load_run
+
     try:
-        levels_out = asyncio.run(
-            run_sweep(
-                st.spec,
-                st.prompts_for,
-                mode,
-                levels,
-                num_requests,
-                duration=duration,
-                min_duration=min_duration,
-                repeat=repeat,
-                warmup_requests=warmup,
-                timeout=timeout,
-                seed=st.cfg.seed,
-                max_concurrency=max_concurrency,
-                slo_ttft_ms=slo_ttft_ms,
-                slo_tpot_ms=slo_tpot_ms,
-                counter=st.counter,
-                on_level=_print_level,
-                burstiness=burstiness,
-                gpu_telemetry=gpu,
-                gpu_index=gpu_index,
-                metrics_url=st.metrics_url,
-            )
+        previous = load_run(run_file)
+    except RunFileError as e:
+        raise typer.BadParameter(str(e)) from e
+
+    cfg = previous.config
+    saved_trace = Path(cfg.trace) if cfg.trace else None
+    trace = trace or saved_trace
+    if trace is not None and not trace.is_file():
+        raise typer.BadParameter(
+            f"trace file '{trace}' does not exist; pass --trace with an available copy"
         )
-    except RuntimeError as e:
-        console.print(f"[red]{e}[/red]")
-        raise typer.Exit(1) from e
-    st.after_run()
-    run_res = RunResult(
-        label=label or (out.stem if out else model),
-        config=st.cfg,
-        environment=st.env,
-        levels=levels_out,
+    prompt_source = prompts or cfg.prompts
+    if prompt_source not in ("synthetic", "dolly") and not Path(prompt_source).is_file():
+        raise typer.BadParameter(
+            f"prompt file '{prompt_source}' does not exist; pass --prompts with an available copy"
+        )
+
+    out = out or run_file.with_name(f"{run_file.stem}-rerun.json")
+    if out.resolve() == run_file.resolve():
+        raise typer.BadParameter("--out must not overwrite the source run file")
+
+    st = _setup(
+        url=url or cfg.url,
+        model=model or cfg.model,
+        mode=cfg.mode,
+        levels=cfg.levels,
+        max_concurrency=cfg.max_concurrency,
+        num_requests=cfg.num_requests,
+        duration=cfg.duration,
+        min_duration=cfg.min_duration,
+        repeat=cfg.repeat,
+        input_len=cfg.input_len,
+        output_len=cfg.output_len,
+        prompts=prompt_source,
+        endpoint=cfg.endpoint,
+        ignore_eos=cfg.ignore_eos,
+        temperature=cfg.temperature,
+        warmup=cfg.warmup,
+        seed=cfg.seed,
+        timeout=cfg.timeout,
+        slo_ttft_ms=cfg.slo_ttft_ms,
+        slo_tpot_ms=cfg.slo_tpot_ms,
+        tokenizer=cfg.tokenizer,
+        api_key=api_key,
+        notes=previous.environment.notes,
+        preset=cfg.preset,
+        input_dist=cfg.input_dist,
+        output_dist=cfg.output_dist,
+        arrival_dist=cfg.arrival_dist,
+        burstiness=cfg.burstiness,
+        shared_prefix_tokens=cfg.shared_prefix_tokens,
+        trace=trace,
+        gpu_telemetry=cfg.gpu_telemetry,
+        gpu_index=cfg.gpu_index,
+        scrape_metrics=cfg.scrape_metrics,
     )
-    gpus_with_samples = [lv.gpu_telemetry for lv in levels_out if lv.gpu_telemetry]
-    if gpus_with_samples:
-        run_res.gpu_telemetry = gpus_with_samples[-1]
-    diag = diagnose_run(run_res)
-    run_res.bottleneck_diagnosis = diag.model_dump()
-    _finish(run_res, out, csv, csv_requests)
+    _execute_benchmark(st, out=out, label=f"{previous.label} (rerun)")
 
 
 @app.command("find-capacity")
@@ -765,6 +873,10 @@ def _capacity_search(
 ) -> RunResult:
     """Warm up, search for capacity, ask the server about the model; shared by
     `find-capacity` and `quick`."""
+    from .capacity import find_capacity, passes
+    from .load import check_warmup, level_runner
+    from .results import RunResult
+
     c = st.cfg
 
     def on_level(lv: LevelResult) -> None:
@@ -809,6 +921,8 @@ def _capacity_search(
 
 def _find_server_and_model(url: str | None, model: str | None) -> tuple[detect.Server, str]:
     """The server at --url, or the first local one found; and the model to measure."""
+    from . import quick as quick_mod
+
     if url:
         server = detect.identify(url)
         if server is None:
@@ -857,9 +971,7 @@ def quick(
         str | None,
         typer.Option(help="Model to measure; default: the loaded one (Ollama) or the first listed"),
     ] = None,
-    max_users: Annotated[
-        int, typer.Option("--max", help="Most users to try")
-    ] = quick_mod.QUICK_MAX_USERS,
+    max_users: Annotated[int, typer.Option("--max", help="Most users to try")] = 32,
     slo_ttft_ms: SloTtft = 500.0,
     slo_tpot_ms: SloTpot = 50.0,
     api_key: ApiKey = None,
@@ -872,6 +984,8 @@ def quick(
 ) -> None:
     """Find your local LLM server, measure it for about a minute, and say how many users it
     can serve. The no-setup way to start; use `find-capacity` / `run` for full control."""
+    from . import quick as quick_mod
+
     server, model = _find_server_and_model(url, model)
 
     st = _setup(
@@ -897,7 +1011,7 @@ def quick(
         api_key=api_key,
         notes="servebench quick",
     )
-    from .report import machine_text
+    from .report import machine_text, save_run
 
     engine = " ".join(x for x in (server.engine, server.version) if x)
     console.print(f"servebench quick: {engine} at {server.url}, model {model}")
@@ -949,7 +1063,10 @@ def submit(
     The saved file holds only hardware model names, engine and model facts, the results and
     the run conditions (power source, GPU clock and power): no hostnames, usernames, IPs,
     URLs or prompts. It is printed in full before you share it."""
+    from . import quick as quick_mod
     from . import submit as submit_mod
+    from .load import run_sweep
+    from .results import RunResult
 
     server, model = _find_server_and_model(url, model)
     host = urlparse(server.url).hostname or ""
@@ -1055,6 +1172,16 @@ def report(
     ] = None,
 ) -> None:
     """Print and compare saved runs; optionally write an HTML/Markdown report with charts or CSV."""
+    from .report import (
+        RunFileError,
+        load_run,
+        print_run,
+        resummarize,
+        write_csv,
+        write_report,
+        write_requests_csv,
+    )
+
     try:
         loaded = [load_run(p) for p in runs]
     except RunFileError as e:
@@ -1101,6 +1228,7 @@ def share(
 ) -> None:
     """Print a Markdown summary to paste into a post or issue, and write a PNG card."""
     from . import share as share_mod
+    from .report import RunFileError, load_run
 
     try:
         run_ = load_run(run_file)
@@ -1152,6 +1280,10 @@ def compare_models_cmd(
     files: Annotated[list[Path], typer.Argument(help="Two or more run.json files to compare")],
 ) -> None:
     """Compare multiple models side-by-side on latency, throughput, and energy efficiency."""
+    from rich.table import Table
+
+    from .report import load_run
+
     if len(files) < 2:
         raise typer.BadParameter("Provide at least two run.json files to compare.")
     runs = [load_run(f) for f in files]
@@ -1215,6 +1347,10 @@ def find_context_limit_cmd(
     api_key: ApiKey = None,
 ) -> None:
     """Find maximum working context window before server OOM, context error, or timeout."""
+    from .client import RequestSpec, send_request
+    from .load import make_session
+    from .prompts import Prompt
+
     spec = RequestSpec(url=url, model=model, output_len=output_len, api_key=api_key)
     lengths = []
     curr = start
@@ -1297,6 +1433,9 @@ def check_cmd(
     ] = 1.0,
 ) -> None:
     """CI Performance Regression Gate: compare candidate run vs baseline and fail on regressions."""
+    from .check import CheckThresholds, evaluate_regression, print_check_report
+    from .report import RunFileError, load_run
+
     try:
         cand_run = load_run(candidate)
         base_run = load_run(baseline)
@@ -1360,6 +1499,11 @@ def roofline_cmd(
     ] = None,
 ) -> None:
     """Hardware Roofline Model: compute MBU %, MFU %, and plot ASCII roofline curve."""
+    from rich.table import Table
+
+    from .report import load_run
+    from .roofline import compute_roofline, render_ascii_roofline
+
     levels_data = []
     effective_model = model
     effective_gpu = gpu
@@ -1487,6 +1631,13 @@ def tune_cmd(
     ] = None,
 ) -> None:
     """Automated Server Tuning: evaluate concurrency knees and generate production config flags."""
+    from rich.table import Table
+
+    from .load import run_sweep
+    from .report import load_run
+    from .results import RunConfig
+    from .tune import evaluate_tuning
+
     if run_file is not None:
         try:
             run = load_run(run_file)
@@ -1567,6 +1718,8 @@ def top_cmd(
     ] = False,
 ) -> None:
     """Real-Time Interactive TUI: live GPU telemetry, wattage, tokens/sec, and queue monitor."""
+    from .top import run_top_monitor
+
     try:
         asyncio.run(
             run_top_monitor(

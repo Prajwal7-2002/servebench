@@ -126,6 +126,71 @@ def test_cli_run_and_report_against_mock_server(server, tmp_path):
     assert html.exists()
 
 
+def test_cli_rerun_replays_saved_configuration_and_seed(server, tmp_path):
+    source = tmp_path / "source.json"
+    original = runner.invoke(
+        app,
+        [
+            "run",
+            "--url",
+            server.url,
+            "--model",
+            "mock-model",
+            "--concurrency",
+            "1,2",
+            "--num-requests",
+            "3",
+            "--input-len",
+            "24",
+            "--output-len",
+            "4",
+            "--warmup",
+            "0",
+            "--seed",
+            "812",
+            "--gpu-index",
+            "2",
+            "--no-gpu",
+            "--out",
+            str(source),
+        ],
+    )
+    assert original.exit_code == 0, original.output
+
+    secret = "rerun-api-key-not-saved"
+    output = tmp_path / "source-rerun.json"
+    rerun = runner.invoke(
+        app,
+        [
+            "rerun",
+            str(source),
+            "--model",
+            "mock-model-override",
+            "--api-key",
+            secret,
+        ],
+    )
+
+    assert rerun.exit_code == 0, rerun.output
+    result = load_run(output)
+    assert result.label == "source (rerun)"
+    assert result.config.url == server.url
+    assert result.config.model == "mock-model-override"
+    assert result.config.levels == [1, 2]
+    assert result.config.num_requests == 3
+    assert result.config.input_len == 24
+    assert result.config.output_len == 4
+    assert result.config.seed == 812
+    assert result.config.gpu_index == 2
+    assert result.config.gpu_telemetry is False
+    assert [level.summary.completed for level in result.levels] == [3, 3]
+    assert secret not in output.read_text(encoding="utf-8")
+
+    overwrite = runner.invoke(app, ["rerun", str(source), "--out", str(source)])
+    assert overwrite.exit_code != 0
+    assert "must not overwrite the source" in plain(overwrite.output)
+
+
 def test_cli_needs_exactly_one_mode():
     res = runner.invoke(app, ["run", "--url", "http://x/v1", "--model", "m"])
     assert res.exit_code != 0
