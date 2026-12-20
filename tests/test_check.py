@@ -1,10 +1,12 @@
 """Tests for CI Performance Regression Gate (`servebench check`)."""
 
+from io import StringIO
 from pathlib import Path
 
+from rich.console import Console
 from typer.testing import CliRunner
 
-from servebench.check import evaluate_regression
+from servebench.check import CheckThresholds, evaluate_regression, print_check_report
 from servebench.cli import app
 from servebench.metrics import summarize
 from servebench.report import save_run
@@ -135,3 +137,31 @@ def test_check_cli_pass_and_fail(tmp_path: Path):
     assert res_fail.exit_code == 1
     assert "FAILED" in res_fail.stdout
     assert "Performance Regressions Detected" in res_fail.stdout
+
+
+def test_evaluate_regression_goodput_failure_and_threshold():
+    base = _make_run("baseline", ttft_s=0.100, tpot_s=0.020, tok_s=100.0)
+    cand = _make_run("candidate", ttft_s=0.100, tpot_s=0.020, tok_s=100.0)
+    base.levels[0].summary.goodput = 20.0
+    cand.levels[0].summary.goodput = 15.0  # 25% drop (>10% default limit)
+
+    report = evaluate_regression(cand, base)
+    assert report.passed is False
+    assert any("Goodput dropped by 25.0%" in f for f in report.failures)
+
+    relaxed = evaluate_regression(cand, base, CheckThresholds(max_goodput_pct=30.0))
+    assert relaxed.passed is True
+
+
+def test_print_check_report_formats_goodput_delta():
+    base = _make_run("baseline", ttft_s=0.100, tpot_s=0.020, tok_s=100.0)
+    cand = _make_run("candidate", ttft_s=0.100, tpot_s=0.020, tok_s=100.0)
+    base.levels[0].summary.goodput = 20.0
+    cand.levels[0].summary.goodput = 15.0
+
+    report = evaluate_regression(cand, base)
+    buf = StringIO()
+    print_check_report(report, Console(file=buf, force_terminal=False, width=120))
+    out = buf.getvalue()
+    assert "Goodput" in out
+    assert "-25.0%" in out

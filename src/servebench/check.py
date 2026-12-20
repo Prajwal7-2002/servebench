@@ -154,7 +154,33 @@ def evaluate_regression(
                 level_failures.append(fail_msg)
                 overall_failures.append(fail_msg)
 
-        # 4. Error Rate
+        # 4. Goodput (higher is better; positive diff = goodput drop)
+        b_goodput = b_sum.goodput
+        c_goodput = c_sum.goodput
+        if b_goodput > 0:
+            goodput_drop_pct = ((b_goodput - c_goodput) / b_goodput) * 100.0
+            goodput_pass = goodput_drop_pct <= thresh.max_goodput_pct
+            metrics.append(
+                MetricComparison(
+                    metric="Goodput",
+                    baseline=round(b_goodput, 2),
+                    candidate=round(c_goodput, 2),
+                    unit="req/s",
+                    change_pct=round(-goodput_drop_pct, 1),  # negative indicates drop
+                    passed=goodput_pass,
+                    threshold_pct=thresh.max_goodput_pct,
+                )
+            )
+            if not goodput_pass:
+                limit_s = f"-{thresh.max_goodput_pct:.1f}%"
+                fail_msg = (
+                    f"[{c_lv.label}] Goodput dropped by {goodput_drop_pct:.1f}% "
+                    f"({b_goodput:.2f} -> {c_goodput:.2f} req/s, limit {limit_s})"
+                )
+                level_failures.append(fail_msg)
+                overall_failures.append(fail_msg)
+
+        # 5. Error Rate
         total_reqs = len(c_lv.requests)
         failed_reqs = sum(1 for r in c_lv.requests if not r.ok)
         error_rate_pct = (failed_reqs / total_reqs * 100.0) if total_reqs > 0 else 0.0
@@ -222,7 +248,7 @@ def print_check_report(report: CheckReport, console: Console | None = None) -> N
             if m.metric in ("TTFT p50", "TPOT p50"):
                 sign = "+" if m.change_pct > 0 else ""
                 diff_str = f"{sign}{m.change_pct:.1f}%"
-            elif m.metric == "Throughput":
+            elif m.metric in ("Throughput", "Goodput"):
                 diff_str = f"{m.change_pct:+.1f}%"
             else:
                 diff_str = f"{m.candidate:.1f}%"
