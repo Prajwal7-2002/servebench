@@ -116,3 +116,183 @@ def test_generate_engine_config_engines():
 
     rec_mini = generate_engine_config("mini-infer", "qwen2.5-0.5b", 6, 320.0)
     assert any("--max-batch-size 6" in flag for flag in rec_mini.recommended_cli_flags)
+    assert all("3.8%" not in line for line in rec_mini.rationale)
+
+
+def _make_tuning_run(levels: list[LevelResult], engine: str = "Ollama") -> RunResult:
+    return RunResult(
+        label="test",
+        config=RunConfig(
+            url="http://127.0.0.1:11434/v1",
+            model="qwen2.5:0.5b",
+            levels=[lv.value for lv in levels],
+        ),
+        environment=Environment(
+            servebench_version="1.1.7",
+            python="3.12",
+            platform="Windows",
+            timestamp="2026-10-22T00:00:00Z",
+            engine=engine,
+        ),
+        levels=levels,
+    )
+
+
+def _make_summary(
+    *,
+    completed: int = 20,
+    failed: int = 0,
+    output_throughput: float = 100.0,
+    ttft_p50_s: float = 0.05,
+    itl_p50_s: float = 0.01,
+    slo_attainment: float | None = None,
+) -> Summary:
+    return Summary(
+        completed=completed,
+        failed=failed,
+        duration=5.0,
+        request_throughput=completed / 5.0,
+        output_throughput=output_throughput,
+        goodput=completed / 5.0,
+        slo_attainment=slo_attainment,
+        slo_ttft_ms=150.0 if slo_attainment is not None else None,
+        slo_tpot_ms=40.0 if slo_attainment is not None else None,
+        ttft=Stats(count=completed, mean=ttft_p50_s, p50=ttft_p50_s),
+        tpot=Stats(count=completed, mean=itl_p50_s, p50=itl_p50_s),
+        itl=Stats(count=completed, mean=itl_p50_s, p50=itl_p50_s),
+        e2e=Stats(count=completed, mean=1.0, p50=1.0),
+    )
+
+
+def test_evaluate_tuning_converts_latencies_ge_10s_from_seconds_to_ms():
+    levels = [
+        LevelResult(
+            mode="concurrency",
+            value=1.0,
+            duration=5.0,
+            requests=[],
+            summary=_make_summary(ttft_p50_s=12.5, itl_p50_s=10.5, output_throughput=50.0),
+        ),
+        LevelResult(
+            mode="concurrency",
+            value=4.0,
+            duration=5.0,
+            requests=[],
+            summary=_make_summary(ttft_p50_s=0.08, itl_p50_s=0.01, output_throughput=120.0),
+        ),
+    ]
+    report = evaluate_tuning(
+        _make_tuning_run(levels),
+        target_ttft_p50_ms=150.0,
+        target_itl_p50_ms=40.0,
+    )
+
+    assert report.all_levels_analyzed[0]["ttft_p50_ms"] == 12500.0
+    assert report.all_levels_analyzed[0]["itl_p50_ms"] == 10500.0
+    assert report.all_levels_analyzed[0]["slo_pass"] is False
+    assert report.optimal_concurrency == 4
+
+
+def test_evaluate_tuning_error_rate_uses_completed_and_failed():
+    levels = [
+        LevelResult(
+            mode="concurrency",
+            value=1.0,
+            duration=5.0,
+            requests=[],
+            summary=_make_summary(completed=99, failed=1, ttft_p50_s=0.05, itl_p50_s=0.01),
+        ),
+    ]
+    report = evaluate_tuning(
+        _make_tuning_run(levels),
+        target_ttft_p50_ms=150.0,
+        target_itl_p50_ms=40.0,
+    )
+
+    assert report.all_levels_analyzed[0]["slo_pass"] is True
+    assert report.optimal_concurrency == 1
+
+
+def test_evaluate_tuning_keeps_passing_c1_over_failing_higher_concurrency():
+    levels = [
+        LevelResult(
+            mode="concurrency",
+            value=1.0,
+            duration=5.0,
+            requests=[],
+            summary=_make_summary(output_throughput=100.0, ttft_p50_s=0.08, itl_p50_s=0.01),
+        ),
+        LevelResult(
+            mode="concurrency",
+            value=4.0,
+            duration=5.0,
+            requests=[],
+            summary=_make_summary(output_throughput=200.0, ttft_p50_s=0.18, itl_p50_s=0.01),
+        ),
+    ]
+    report = evaluate_tuning(
+        _make_tuning_run(levels),
+        target_ttft_p50_ms=150.0,
+        target_itl_p50_ms=40.0,
+    )
+
+    assert report.all_levels_analyzed[0]["slo_pass"] is True
+    assert report.all_levels_analyzed[1]["slo_pass"] is False
+    assert report.optimal_concurrency == 1
+    assert report.peak_sustainable_tok_s == 100.0
+
+
+def test_evaluate_tuning_reports_measured_slo_compliance_or_none():
+    run_with_slo = _make_tuning_run(
+        [
+            LevelResult(
+                mode="concurrency",
+                value=2.0,
+                duration=5.0,
+                requests=[],
+                summary=_make_summary(slo_attainment=0.85),
+            )
+        ]
+    )
+    report_with_slo = evaluate_tuning(run_with_slo)
+    assert report_with_slo.recommendation.slo_compliance_pct == 85.0
+
+    run_without_slo = _make_tuning_run(
+        [
+            LevelResult(
+                mode="concurrency",
+                value=2.0,
+                duration=5.0,
+                requests=[],
+                summary=_make_summary(slo_attainment=None),
+            )
+        ]
+    )
+    report_without_slo = evaluate_tuning(run_without_slo)
+    assert report_without_slo.recommendation.slo_compliance_pct is None
+
+
+def test_evaluate_tuning_no_passing_level_defaults_to_first_tested_level():
+    levels = [
+        LevelResult(
+            mode="concurrency",
+            value=2.0,
+            duration=5.0,
+            requests=[],
+            summary=_make_summary(output_throughput=80.0, ttft_p50_s=0.5, itl_p50_s=0.1),
+        ),
+        LevelResult(
+            mode="concurrency",
+            value=4.0,
+            duration=5.0,
+            requests=[],
+            summary=_make_summary(output_throughput=120.0, ttft_p50_s=0.9, itl_p50_s=0.2),
+        ),
+    ]
+    report = evaluate_tuning(
+        _make_tuning_run(levels),
+        target_ttft_p50_ms=150.0,
+        target_itl_p50_ms=40.0,
+    )
+
+    assert report.optimal_concurrency == 2
